@@ -382,15 +382,32 @@ pub(crate) fn set_ownership(path: &str, uid: u32, gid: u32, mode: u32) -> Result
 }
 
 /// Hand the board's device nodes to `claimant_uid`. Returns human readable failures; an
-/// empty vec means every node of the spec is now locked.
+/// empty vec means every node of the spec that exists is now locked.
 pub fn lock_devices(spec: &FpgaSpec, claimant_uid: u32, state: &mut DiskState) -> Vec<String> {
+    lock_devices_in(spec, claimant_uid, state, std::path::Path::new(PCI_DEVICES))
+}
+
+/// `lock_devices` with the board's driver binding read from `pci_devices`.
+///
+/// A board with no driver bound has no nodes yet: its driver creates them, and a later pass
+/// locks them (a deployment claims the board before loading the driver). Such absent nodes are
+/// expected, not failures; `status` shows the board as waiting for its driver. A node missing
+/// while a driver is bound, and any other error, is a failure.
+pub fn lock_devices_in(
+    spec: &FpgaSpec,
+    claimant_uid: u32,
+    state: &mut DiskState,
+    pci_devices: &std::path::Path,
+) -> Vec<String> {
+    let bound = bound_driver(pci_devices, &spec.bdf).is_some();
     let mut failures = vec![];
-    for path in &board_devices(spec) {
+    for path in &board_devices_in(spec, pci_devices) {
         if state.device_locks.iter().any(|l| &l.path == path) {
             continue; // already ours
         }
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
+            Err(err) if !bound && err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 failures.push(format!("{}: {}", path, err));
                 continue;
@@ -790,6 +807,49 @@ mod device_prefix_tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert_eq!(board_devices_in(&spec, &devices), paths(&[expected]), "{}", driver);
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Locking a claimed board whose driver is not loaded yet finds no nodes. That is expected
+    /// and must not be reported (acquire and release printed "enforcement failed ... No such
+    /// file or directory" for it); missing nodes on a bound board and other errors still are.
+    #[test]
+    fn absent_nodes_of_an_unbound_board_are_not_lock_failures() {
+        let me = unsafe { libc::getuid() };
+        let root = std::env::temp_dir().join(format!("fpgahog-absent-{}", std::process::id()));
+        let pci = root.join("devices");
+        let endpoint = pci.join("0000:81:00.0");
+        fs::create_dir_all(&endpoint).unwrap();
+        let not_a_dir = root.join("plain-file");
+        fs::write(&not_a_dir, b"").unwrap();
+        let absent = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut spec = FpgaSpec {
+            alias: "v80".into(),
+            bdf: "0000:81:00.0".into(),
+            pci_id: String::new(),
+            devices: vec![absent("node_reconfig"), absent("node_v0")],
+            cables: vec![],
+        };
+        let mut state = crate::diskstate::load_default();
+
+        // Unbound: nothing to lock yet, and nothing to report.
+        assert!(lock_devices_in(&spec, me, &mut state, &pci).is_empty());
+        assert!(state.device_locks.is_empty());
+
+        // Unbound, but a node path that cannot be checked: a real failure.
+        spec.devices.push(not_a_dir.join("node").to_string_lossy().into_owned());
+        let failures = lock_devices_in(&spec, me, &mut state, &pci);
+        assert_eq!(failures.len(), 1, "{:?}", failures);
+        spec.devices.pop();
+
+        // A driver is bound, so its nodes should exist: missing ones are failures.
+        let driver = root.join("drivers/xdma");
+        fs::create_dir_all(&driver).unwrap();
+        std::os::unix::fs::symlink(&driver, endpoint.join("driver")).unwrap();
+        let failures = lock_devices_in(&spec, me, &mut state, &pci);
+        assert_eq!(failures.len(), 2, "{:?}", failures);
+        assert!(failures.iter().all(|f| f.contains("No such file")), "{:?}", failures);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
