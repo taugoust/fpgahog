@@ -409,6 +409,11 @@ pub fn sync_device_locks(state: &mut DiskState) {
                 );
                 keep.push(lock);
             }
+            // An unloaded driver removes its nodes. There is nothing to hand back: a node it
+            // creates again starts with the driver's own ownership and mode.
+            None if !std::path::Path::new(&lock.path).exists() => {
+                println!("released {} ({}): the node is gone", lock.path, lock.alias)
+            }
             None => match set_ownership(&lock.path, lock.orig_uid, lock.orig_gid, lock.orig_mode) {
                 Ok(_) => println!("released {} ({})", lock.path, lock.alias),
                 Err(err) => {
@@ -579,6 +584,22 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o666);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn releasing_a_lock_whose_node_is_gone_drops_it() {
+        // The driver was unloaded before the claim ended, which removed its nodes.
+        let mut state = load_default();
+        state.device_locks = vec![DeviceLock {
+            path: "/dev/fpgahog-test-node-that-does-not-exist".into(),
+            alias: "scratch".into(),
+            orig_uid: 0,
+            orig_gid: 0,
+            orig_mode: 0o666,
+            claimant_uid: 1000,
+        }];
+        sync_device_locks(&mut state);
+        assert!(state.device_locks.is_empty(), "a lock on a vanished node must not linger");
     }
 }
 

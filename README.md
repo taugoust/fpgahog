@@ -83,7 +83,11 @@ a reused claim. `reservation verify --bdf <BDF>` reapplies and checks locks
 after driver reload. These commands require root (normally through `sudo`,
 which preserves the invoking user's identity). They never force a takeover.
 A missing configured device or cable fails enforcement verification rather
-than silently accepting an advisory reservation.
+than silently accepting an advisory reservation. One exception: `acquire`
+accepts missing device nodes while no driver is bound to the board, because
+the driver creates them and a deployment claims the board before loading it.
+The cable and its consoles must still be locked, and `verify` stays strict, so
+run it after loading the driver.
 
 ## What an exclusive claim enforces
 
