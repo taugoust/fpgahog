@@ -175,9 +175,11 @@ fn verify_enforcement(state: &DiskState, spec: &FpgaSpec, nodes: Nodes) -> Resul
     };
     let exists = |path: &str| std::path::Path::new(path).exists();
     let bound = driver_bound(std::path::Path::new(PCI_DEVICES), &spec.bdf);
-    let devices_ok = devices_enforced(&spec.devices, nodes, bound, locked, exists);
+    // The nodes under the names the bound driver creates (legacy or isolated Coyote naming).
+    let devices = fpga::board_devices(spec);
+    let devices_ok = devices_enforced(&devices, nodes, bound, locked, exists);
     // Something must actually be locked: a board whose only nodes are absent has no protection.
-    let any_locked = !spec.cables.is_empty() || spec.devices.iter().any(|path| locked(path));
+    let any_locked = !spec.cables.is_empty() || devices.iter().any(|path| locked(path));
     let cables_ok = spec.cables.iter().all(|serial| {
         matches!(
             cable::view(

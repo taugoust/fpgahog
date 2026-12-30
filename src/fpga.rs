@@ -121,6 +121,81 @@ fn device_prefix(driver: &str) -> Option<String> {
         .map(|(_, prefix)| prefix.to_string())
 }
 
+/// The board-specific part of a Coyote device node, `0_v0` for `/dev/coyote_versal_fpga_0_v0`.
+/// Coyote has two naming schemes: the single legacy driver (`coyote_driver`) creates
+/// `coyote_fpga_<board>_...`, and each isolated per-platform driver (`coyote_driver_<family>`)
+/// creates `coyote_<family>_fpga_<board>_...`. The suffix is the same in both.
+fn coyote_node_suffix(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/dev/coyote_")?;
+    let at = name.find("fpga_")?;
+    let family = &name[..at];
+    if !(family.is_empty()
+        || (family.ends_with('_')
+            && family.len() > 1
+            && family[..family.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')))
+    {
+        return None;
+    }
+    let suffix = &name[at + "fpga_".len()..];
+    if !suffix.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(suffix)
+}
+
+/// The configured device nodes under the names the bound driver actually creates. The inventory
+/// lists a Coyote board's nodes under one naming scheme, but which scheme the nodes have depends
+/// on which Coyote driver is loaded: with the legacy driver a V80's `coyote_versal_fpga_0_v0`
+/// is `coyote_fpga_0_v0`. So while a Coyote driver is bound, every configured Coyote node is
+/// renamed to that driver's prefix, keeping its board index and region. Nothing else changes:
+/// other nodes, and every node while no Coyote driver is bound, keep their configured names (an
+/// unbound board has no nodes, and a board on some other driver has none of these).
+pub fn nodes_for_driver(configured: &[String], driver: Option<&str>) -> Vec<String> {
+    let prefix = driver
+        .filter(|d| *d == "coyote_driver" || d.starts_with("coyote_driver_"))
+        .and_then(device_prefix);
+    let mut out: Vec<String> = vec![];
+    for path in configured {
+        let renamed = match (&prefix, coyote_node_suffix(path)) {
+            (Some(prefix), Some(suffix)) => format!("/dev/{}{}", prefix, suffix),
+            _ => path.clone(),
+        };
+        if !out.contains(&renamed) {
+            out.push(renamed);
+        }
+    }
+    out
+}
+
+fn normalize_bdf(bdf: &str) -> String {
+    if bdf.len() == 7 {
+        format!("0000:{}", bdf.to_ascii_lowercase())
+    } else {
+        bdf.to_ascii_lowercase()
+    }
+}
+
+/// The driver bound to a PCI function, as sysfs reports it.
+pub fn bound_driver(pci_devices: &std::path::Path, bdf: &str) -> Option<String> {
+    fs::read_link(pci_devices.join(normalize_bdf(bdf)).join("driver"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// The board's device nodes as they are named now: see `nodes_for_driver`.
+pub fn board_devices_in(spec: &FpgaSpec, pci_devices: &std::path::Path) -> Vec<String> {
+    let driver = bound_driver(pci_devices, &spec.bdf);
+    nodes_for_driver(&spec.devices, driver.as_deref())
+}
+
+/// `board_devices_in` on this host's sysfs. Enforcement, verification and status use this list,
+/// never `spec.devices` directly.
+pub fn board_devices(spec: &FpgaSpec) -> Vec<String> {
+    board_devices_in(spec, std::path::Path::new(PCI_DEVICES))
+}
+
 /// Best-effort guess of the device nodes belonging to one discovered board. Returns an
 /// empty list whenever the answer would be a coin flip.
 fn guess_devices(target: &DiscoveredFpga, all: &[DiscoveredFpga]) -> Vec<String> {
@@ -179,8 +254,9 @@ pub fn merge_into_settings(state: &mut DiskState, discovered: &[DiscoveredFpga])
                 // Replace the node list only when none of it exists any more, which is what a
                 // driver rename or reload looks like. A partly valid list was probably edited by
                 // hand, so it is reported rather than overwritten.
-                let present = spec
-                    .devices
+                // Count the nodes under the bound driver's names: a configured Coyote list in
+                // the other naming scheme is still the right list.
+                let present = nodes_for_driver(&spec.devices, found.driver.as_deref())
                     .iter()
                     .filter(|d| std::path::Path::new(d.as_str()).exists())
                     .count();
@@ -309,7 +385,7 @@ pub(crate) fn set_ownership(path: &str, uid: u32, gid: u32, mode: u32) -> Result
 /// empty vec means every node of the spec is now locked.
 pub fn lock_devices(spec: &FpgaSpec, claimant_uid: u32, state: &mut DiskState) -> Vec<String> {
     let mut failures = vec![];
-    for path in &spec.devices {
+    for path in &board_devices(spec) {
         if state.device_locks.iter().any(|l| &l.path == path) {
             continue; // already ours
         }
@@ -392,6 +468,19 @@ pub fn sync_device_locks(state: &mut DiskState) {
             .map(|(_, user)| (user.clone(), util::get_uid(user)));
 
         match owner {
+            // A lock on a node that is gone and that the board no longer has under this name
+            // (its driver was swapped for one with the other Coyote naming scheme) is dropped:
+            // there is nothing to hand back, and a node of that name created later belongs to
+            // whichever board its driver serves, not necessarily to this one.
+            Some(_)
+                if !std::path::Path::new(&lock.path).exists()
+                    && !current_devices(state, &lock.alias).contains(&lock.path) =>
+            {
+                println!(
+                    "dropped lock on {} ({}): the node is gone and the board's driver names its nodes differently",
+                    lock.path, lock.alias
+                )
+            }
             Some((_, Some(uid))) => {
                 if lock.claimant_uid != uid {
                     println!(
@@ -456,6 +545,15 @@ pub fn sync_device_locks(state: &mut DiskState) {
             Err(err) => println!("WARN: could not re-assert {}: {}", lock.path, err),
         }
     }
+}
+
+/// The current device nodes of the board with this alias (empty for an unknown alias).
+fn current_devices(state: &DiskState, alias: &str) -> Vec<String> {
+    state
+        .settings
+        .fpga(alias)
+        .map(board_devices)
+        .unwrap_or_default()
 }
 
 /// Locks currently held for one alias.
@@ -621,5 +719,116 @@ mod device_prefix_tests {
         assert_eq!(device_prefix("coyote_driver").as_deref(), Some("coyote_fpga_"));
         assert_eq!(device_prefix("xdma").as_deref(), Some("xdma"));
         assert_eq!(device_prefix("nvme"), None);
+    }
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| format!("/dev/{}", n)).collect()
+    }
+
+    /// A V80 configured under the isolated names, then driven by either Coyote driver.
+    #[test]
+    fn coyote_nodes_follow_the_bound_driver() {
+        let isolated = paths(&["coyote_versal_fpga_0_v0", "coyote_versal_fpga_0_reconfig", "ttyUSB2"]);
+        let legacy = paths(&["coyote_fpga_0_v0", "coyote_fpga_0_reconfig", "ttyUSB2"]);
+        assert_eq!(nodes_for_driver(&isolated, Some("coyote_driver")), legacy);
+        assert_eq!(nodes_for_driver(&isolated, Some("coyote_driver_versal")), isolated);
+        assert_eq!(nodes_for_driver(&legacy, Some("coyote_driver_versal")), isolated);
+        assert_eq!(nodes_for_driver(&legacy, Some("coyote_driver")), legacy);
+        assert_eq!(
+            nodes_for_driver(&paths(&["coyote_fpga_1_v3"]), Some("coyote_driver_ultrascale_plus")),
+            paths(&["coyote_ultrascale_plus_fpga_1_v3"])
+        );
+        assert_eq!(
+            nodes_for_driver(&paths(&["coyote_ultrascale_plus_fpga_1_v3"]), Some("coyote_driver")),
+            paths(&["coyote_fpga_1_v3"])
+        );
+    }
+
+    /// Without a Coyote driver nothing is renamed: an unbound board has no nodes to find, and
+    /// another driver's nodes are not these.
+    #[test]
+    fn coyote_nodes_keep_their_names_without_a_coyote_driver() {
+        let isolated = paths(&["coyote_versal_fpga_0_v0", "coyote_versal_fpga_0_reconfig"]);
+        assert_eq!(nodes_for_driver(&isolated, None), isolated);
+        assert_eq!(nodes_for_driver(&isolated, Some("xdma")), isolated);
+        assert_eq!(nodes_for_driver(&isolated, Some("loom_coyote")), isolated);
+    }
+
+    #[test]
+    fn only_coyote_node_names_are_renamed() {
+        let others = paths(&["xdma0_user", "coyote_fpga", "coyote_fpga_x", "coyote_Versal_fpga_0_v0", "coyote_sysfs_0"]);
+        assert_eq!(nodes_for_driver(&others, Some("coyote_driver_versal")), others);
+        assert_eq!(coyote_node_suffix("/dev/coyote_fpga_0_v0"), Some("0_v0"));
+        assert_eq!(coyote_node_suffix("/dev/coyote_ultrascale_plus_fpga_2_reconfig"), Some("2_reconfig"));
+        assert_eq!(coyote_node_suffix("/dev/coyote__fpga_0_v0"), None);
+        assert_eq!(coyote_node_suffix("/tmp/coyote_fpga_0_v0"), None);
+    }
+
+    /// The driver is read from the board's sysfs `driver` link, as the kernel exposes it.
+    #[test]
+    fn board_devices_read_the_bound_driver_from_sysfs() {
+        let root = std::env::temp_dir().join(format!("fpgahog-nodes-{}", std::process::id()));
+        let endpoint = root.join("devices/0000:81:00.0");
+        fs::create_dir_all(&endpoint).unwrap();
+        let spec = FpgaSpec {
+            alias: "v80".into(),
+            bdf: "81:00.0".into(),
+            pci_id: String::new(),
+            devices: paths(&["coyote_versal_fpga_0_v0"]),
+            cables: vec![],
+        };
+        let devices = root.join("devices");
+        assert_eq!(board_devices_in(&spec, &devices), spec.devices, "unbound");
+        for (driver, expected) in [
+            ("coyote_driver", "coyote_fpga_0_v0"),
+            ("coyote_driver_versal", "coyote_versal_fpga_0_v0"),
+        ] {
+            let target = root.join("drivers").join(driver);
+            fs::create_dir_all(&target).unwrap();
+            let link = endpoint.join("driver");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(board_devices_in(&spec, &devices), paths(&[expected]), "{}", driver);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// After a driver swap the old scheme's lock is dropped, so a node of that name created
+    /// later (by another board's driver) is never re-asserted for this claim. A lock on a node
+    /// that the board still has under its current names is kept while the claim lives.
+    #[test]
+    fn a_lock_under_the_other_naming_scheme_is_dropped_once_gone() {
+        let me = unsafe { libc::getuid() };
+        let user = util::get_username(me);
+        let mut state = crate::diskstate::load_default();
+        state.settings.fpgas = vec![FpgaSpec {
+            alias: "v80".into(),
+            bdf: "0000:ff:1f.7".into(), // no such PCI function: unbound
+            pci_id: String::new(),
+            devices: paths(&["coyote_versal_fpga_97_v0"]),
+            cables: vec![],
+        }];
+        state.claims = vec![crate::diskstate::Claim {
+            id: 1,
+            timeout: None,
+            soft_timeout: None,
+            exclusive: true,
+            user,
+            comment: String::new(),
+            resources: vec![crate::diskstate::ResourceId::Fpga("v80".into())],
+            inhibit: true,
+        }];
+        let lock = |path: &str| DeviceLock {
+            path: path.into(),
+            alias: "v80".into(),
+            orig_uid: 0,
+            orig_gid: 0,
+            orig_mode: 0o666,
+            claimant_uid: me,
+        };
+        state.device_locks = vec![lock("/dev/coyote_fpga_97_v0"), lock("/dev/coyote_versal_fpga_97_v0")];
+        sync_device_locks(&mut state);
+        let left: Vec<&str> = state.device_locks.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(left, vec!["/dev/coyote_versal_fpga_97_v0"]);
     }
 }
