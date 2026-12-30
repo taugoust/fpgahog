@@ -103,7 +103,9 @@ run it after loading the driver.
   systemd timers, and takes every registered board.
 
 If a lock cannot be applied the claim is still recorded, and `status` says `ENFORCEMENT FAILED`
-rather than implying protection that is not there.
+rather than implying protection that is not there. A claimed board with no driver bound has no
+device nodes yet; `status` shows it as `claimed, waiting for driver (0/2 nodes present)`, and the
+nodes are locked once the driver creates them.
 
 ## Holding off reboots
 
