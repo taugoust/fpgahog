@@ -134,13 +134,50 @@ fn expiry(text: &str) -> Result<Option<DateTime<Local>>, String> {
     Ok(Some(until))
 }
 
-fn verify_enforcement(state: &DiskState, spec: &FpgaSpec) -> Result<(), String> {
+/// How strictly `verify_enforcement` treats device nodes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Nodes {
+    /// Every configured device node must exist and be locked.
+    Required,
+    /// A node may be absent while no driver is bound to the board: the driver creates it, and a
+    /// deployment acquires its claim before loading the driver. Nodes that exist must be locked.
+    AbsentIfUnbound,
+}
+
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+
+/// Whether a driver is bound to the board's PCI function.
+fn driver_bound(pci_devices: &std::path::Path, bdf: &str) -> bool {
+    let bdf = normalize_bdf(bdf).unwrap_or_else(|_| bdf.to_string());
+    pci_devices.join(bdf).join("driver").exists()
+}
+
+/// Whether the board's device nodes are enforced. `locked` says whether a node is locked by its
+/// claim, `exists` whether it exists at all.
+fn devices_enforced(
+    devices: &[String],
+    nodes: Nodes,
+    bound: bool,
+    locked: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> bool {
+    devices.iter().all(|path| {
+        locked(path) || (nodes == Nodes::AbsentIfUnbound && !bound && !exists(path))
+    })
+}
+
+fn verify_enforcement(state: &DiskState, spec: &FpgaSpec, nodes: Nodes) -> Result<(), String> {
     let locks = fpga::locks_for(state, &spec.alias);
-    let devices_ok = spec.devices.iter().all(|path| {
+    let locked = |path: &str| {
         locks
             .iter()
-            .any(|l| l.path == *path && fpga::lock_is_intact(l) == Some(true))
-    });
+            .any(|l| l.path == path && fpga::lock_is_intact(l) == Some(true))
+    };
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    let bound = driver_bound(std::path::Path::new(PCI_DEVICES), &spec.bdf);
+    let devices_ok = devices_enforced(&spec.devices, nodes, bound, locked, exists);
+    // Something must actually be locked: a board whose only nodes are absent has no protection.
+    let any_locked = !spec.cables.is_empty() || spec.devices.iter().any(|path| locked(path));
     let cables_ok = spec.cables.iter().all(|serial| {
         matches!(
             cable::view(
@@ -152,7 +189,7 @@ fn verify_enforcement(state: &DiskState, spec: &FpgaSpec) -> Result<(), String> 
             cable::CableView::Present { locked: true }
         )
     });
-    if (spec.devices.is_empty() && spec.cables.is_empty()) || !devices_ok || !cables_ok {
+    if !any_locked || !devices_ok || !cables_ok {
         return Err(format!("reservation for {} is not fully enforced; check device/cable inventory and permissions", spec.alias));
     }
     Ok(())
@@ -208,7 +245,7 @@ pub fn run(action: Action, state: &mut DiskState) -> Result<String, String> {
                 return Err("no active exclusive reservation owned by caller".into());
             }
             fpga::sync_locks(state);
-            verify_enforcement(state, &spec)?;
+            verify_enforcement(state, &spec, Nodes::Required)?;
             claims::keep_locks_asserted(state);
             Ok(format!("reservation enforced for {}", spec.alias))
         }
@@ -223,7 +260,7 @@ pub fn run(action: Action, state: &mut DiskState) -> Result<String, String> {
             conflict(state, &me, &spec)?;
             if let Some(id) = own_claim(state, &me, &spec) {
                 fpga::sync_locks(state);
-                verify_enforcement(state, &spec)?;
+                verify_enforcement(state, &spec, Nodes::AbsentIfUnbound)?;
                 return Ok(format!("Reusing reservation {} for {} (expiry unchanged). Release: sudo fpgahog release '{}'", id, spec.alias, spec.alias.replace('\'', "'\\''")));
             }
             if state.claims.iter().any(|c| c.comment == mark) {
@@ -247,7 +284,7 @@ pub fn run(action: Action, state: &mut DiskState) -> Result<String, String> {
             });
             diskstate::store(state);
             fpga::sync_locks(state);
-            if let Err(err) = verify_enforcement(state, &spec) {
+            if let Err(err) = verify_enforcement(state, &spec, Nodes::AbsentIfUnbound) {
                 remove_created(state, &me, &mark);
                 diskstate::store(state);
                 fpga::sync_locks(state);
@@ -369,6 +406,32 @@ mod tests {
         assert_eq!(s.claims[0], old);
         s.claims[0].exclusive = false;
         assert_eq!(own_claim(&s, "me", &s.settings.fpgas[0]), None);
+    }
+    #[test]
+    fn acquire_accepts_absent_nodes_only_on_an_unbound_board() {
+        let devices = vec!["/dev/a".to_string(), "/dev/b".to_string()];
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        let only_a = |path: &str| path == "/dev/a";
+        // Unbound board without its driver's nodes: acceptable for acquire only.
+        assert!(devices_enforced(&devices, Nodes::AbsentIfUnbound, false, none, none));
+        assert!(!devices_enforced(&devices, Nodes::Required, false, none, none));
+        // A bound board must have every node locked.
+        assert!(!devices_enforced(&devices, Nodes::AbsentIfUnbound, true, none, none));
+        assert!(devices_enforced(&devices, Nodes::AbsentIfUnbound, true, all, all));
+        // A node that exists but is not locked is never acceptable.
+        assert!(!devices_enforced(&devices, Nodes::AbsentIfUnbound, false, none, only_a));
+        assert!(devices_enforced(&devices, Nodes::AbsentIfUnbound, false, only_a, only_a));
+    }
+    #[test]
+    fn driver_binding_is_read_from_sysfs() {
+        let root = std::env::temp_dir().join(format!("fpgahog-pci-{}", std::process::id()));
+        let endpoint = root.join("0000:81:00.0");
+        std::fs::create_dir_all(&endpoint).unwrap();
+        assert!(!driver_bound(&root, "81:00.0"));
+        std::fs::create_dir_all(endpoint.join("driver")).unwrap();
+        assert!(driver_bound(&root, "81:00.0"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn rollback_preserves_preexisting_and_foreign_claims() {
