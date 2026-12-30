@@ -204,9 +204,9 @@ fn enforcement_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec)
 
 /// The device-file part of `enforcement_summary`, for a board that has device files.
 fn device_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec) -> String {
-    let total = spec.devices.len();
-    let missing = spec
-        .devices
+    let devices = fpga::board_devices(spec);
+    let total = devices.len();
+    let missing = devices
         .iter()
         .filter(|d| !std::path::Path::new(d.as_str()).exists())
         .count();
@@ -224,8 +224,7 @@ fn device_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec) -> S
     }
 
     let locks = fpga::locks_for(state, &spec.alias);
-    let intact = spec
-        .devices
+    let intact = devices
         .iter()
         .filter(|path| {
             locks
@@ -389,7 +388,7 @@ fn do_list(state: &diskstate::DiskState) {
         if spec.devices.is_empty() {
             println!("  devices      (none configured: claims cannot be enforced)");
         } else {
-            for device in &spec.devices {
+            for device in &fpga::board_devices(spec) {
                 let gone = !std::path::Path::new(device.as_str()).exists();
                 println!("  device       {}{}", device, if gone { "  (MISSING)" } else { "" });
             }

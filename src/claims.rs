@@ -415,7 +415,7 @@ pub(crate) fn check_free(specs: &[crate::diskstate::FpgaSpec], me: &str, force: 
     let my_uid = util::get_uid(me);
     let mut blocked = false;
     for spec in specs {
-        let mut watched = spec.devices.clone();
+        let mut watched = fpga::board_devices(spec);
         watched.extend(cable::board_paths(spec));
         let foreign: Vec<fpga::Holder> = fpga::holders(&watched)
             .into_iter()
