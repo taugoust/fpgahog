@@ -105,7 +105,8 @@ run it after loading the driver.
 If a lock cannot be applied the claim is still recorded, and `status` says `ENFORCEMENT FAILED`
 rather than implying protection that is not there. A claimed board with no driver bound has no
 device nodes yet; `status` shows it as `claimed, waiting for driver (0/2 nodes present)`, and the
-nodes are locked once the driver creates them.
+nodes are locked once the driver creates them. Claiming, releasing and the re-check job do not
+report those absent nodes as lock failures; `reservation acquire` prints the same phrase.
 
 ## Holding off reboots
 

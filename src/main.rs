@@ -220,6 +220,9 @@ fn device_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec) -> S
     describe_devices(&devices, claimed_exclusively, bound, locked, exists)
 }
 
+/// How `status` begins the phrase for a claimed board whose nodes wait for its driver.
+const WAITING_FOR_DRIVER: &str = "claimed, waiting for driver";
+
 /// `device_summary` on given facts: `bound` says whether a driver is bound to the board's PCI
 /// function, `locked` whether a node is locked by its claim, `exists` whether it exists at all.
 ///
@@ -254,7 +257,7 @@ fn describe_devices(
         .iter()
         .all(|d| locked(d.as_str()) || !exists(d.as_str()));
     if !bound && only_absent_nodes_unlocked {
-        return format!("claimed, waiting for driver ({}/{} nodes present)", present, total);
+        return format!("{} ({}/{} nodes present)", WAITING_FOR_DRIVER, present, total);
     }
     let mut problem = format!("ENFORCEMENT FAILED: {}/{} locked", intact, total);
     if missing > 0 {

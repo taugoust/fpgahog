@@ -197,6 +197,26 @@ fn verify_enforcement(state: &DiskState, spec: &FpgaSpec, nodes: Nodes) -> Resul
     Ok(())
 }
 
+/// What to tell the caller of an acquire that left the board waiting for its driver, given the
+/// board's `status` device phrase. None when the board's nodes need no explanation.
+fn waiting_note(alias: &str, device_summary: &str) -> Option<String> {
+    device_summary.starts_with(crate::WAITING_FOR_DRIVER).then(|| {
+        format!(
+            "{}: {}; its nodes are locked when the driver creates them",
+            alias, device_summary
+        )
+    })
+}
+
+fn print_waiting_note(state: &DiskState, spec: &FpgaSpec) {
+    if spec.devices.is_empty() {
+        return;
+    }
+    if let Some(note) = waiting_note(&spec.alias, &crate::device_summary(state, spec)) {
+        println!("{}", note);
+    }
+}
+
 fn remove_created(state: &mut DiskState, me: &str, mark: &str) {
     state
         .claims
@@ -263,6 +283,7 @@ pub fn run(action: Action, state: &mut DiskState) -> Result<String, String> {
             if let Some(id) = own_claim(state, &me, &spec) {
                 fpga::sync_locks(state);
                 verify_enforcement(state, &spec, Nodes::AbsentIfUnbound)?;
+                print_waiting_note(state, &spec);
                 return Ok(format!("Reusing reservation {} for {} (expiry unchanged). Release: sudo fpgahog release '{}'", id, spec.alias, spec.alias.replace('\'', "'\\''")));
             }
             if state.claims.iter().any(|c| c.comment == mark) {
@@ -293,6 +314,7 @@ pub fn run(action: Action, state: &mut DiskState) -> Result<String, String> {
                 return Err(err);
             }
             claims::keep_locks_asserted(state);
+            print_waiting_note(state, &spec);
             if let Some(until) = timeout {
                 claims::schedule_maintenance(until);
             }
@@ -424,6 +446,18 @@ mod tests {
         // A node that exists but is not locked is never acceptable.
         assert!(!devices_enforced(&devices, Nodes::AbsentIfUnbound, false, none, only_a));
         assert!(devices_enforced(&devices, Nodes::AbsentIfUnbound, false, only_a, only_a));
+    }
+    #[test]
+    fn acquire_explains_a_board_waiting_for_its_driver() {
+        let devices = vec!["/dev/a".to_string(), "/dev/b".to_string()];
+        let none = |_: &str| false;
+        let waiting = crate::describe_devices(&devices, true, false, none, none);
+        assert_eq!(
+            waiting_note("v80", &waiting).as_deref(),
+            Some("v80: claimed, waiting for driver (0/2 nodes present); its nodes are locked when the driver creates them")
+        );
+        assert_eq!(waiting_note("v80", "2/2 locked"), None);
+        assert_eq!(waiting_note("v80", "ENFORCEMENT FAILED: 0/2 locked, 2 nodes missing"), None);
     }
     #[test]
     fn driver_binding_is_read_from_sysfs() {
