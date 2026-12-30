@@ -205,15 +205,38 @@ fn enforcement_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec)
 /// The device-file part of `enforcement_summary`, for a board that has device files.
 fn device_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec) -> String {
     let devices = fpga::board_devices(spec);
-    let total = devices.len();
-    let missing = devices
-        .iter()
-        .filter(|d| !std::path::Path::new(d.as_str()).exists())
-        .count();
     let claimed_exclusively = state
         .claims
         .iter()
         .any(|c| c.exclusive && c.covers_alias(&spec.alias));
+    let bound = fpga::bound_driver(std::path::Path::new(fpga::PCI_DEVICES), &spec.bdf).is_some();
+    let locks = fpga::locks_for(state, &spec.alias);
+    let locked = |path: &str| {
+        locks
+            .iter()
+            .any(|lock| lock.path == path && fpga::lock_is_intact(lock) == Some(true))
+    };
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    describe_devices(&devices, claimed_exclusively, bound, locked, exists)
+}
+
+/// `device_summary` on given facts: `bound` says whether a driver is bound to the board's PCI
+/// function, `locked` whether a node is locked by its claim, `exists` whether it exists at all.
+///
+/// A claimed board with no driver bound has no nodes yet: its driver creates them, and the
+/// claim locks them when they appear (a deployment claims the board before loading the driver).
+/// That is the expected state between claim and driver load, not a failure, as long as every
+/// node that does exist is locked. A bound board must have every node locked.
+fn describe_devices(
+    devices: &[String],
+    claimed_exclusively: bool,
+    bound: bool,
+    locked: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> String {
+    let total = devices.len();
+    let present = devices.iter().filter(|d| exists(d.as_str())).count();
+    let missing = total - present;
 
     if !claimed_exclusively {
         return if missing > 0 {
@@ -223,17 +246,15 @@ fn device_summary(state: &diskstate::DiskState, spec: &diskstate::FpgaSpec) -> S
         };
     }
 
-    let locks = fpga::locks_for(state, &spec.alias);
-    let intact = devices
-        .iter()
-        .filter(|path| {
-            locks
-                .iter()
-                .any(|lock| &lock.path == *path && fpga::lock_is_intact(lock) == Some(true))
-        })
-        .count();
+    let intact = devices.iter().filter(|d| locked(d.as_str())).count();
     if intact == total {
         return format!("{}/{} locked", intact, total);
+    }
+    let only_absent_nodes_unlocked = devices
+        .iter()
+        .all(|d| locked(d.as_str()) || !exists(d.as_str()));
+    if !bound && only_absent_nodes_unlocked {
+        return format!("claimed, waiting for driver ({}/{} nodes present)", present, total);
     }
     let mut problem = format!("ENFORCEMENT FAILED: {}/{} locked", intact, total);
     if missing > 0 {
@@ -714,6 +735,47 @@ mod tests {
         assert!(Cli::try_parse_from(["hosthog", "claim", "--exclusive", "15min", "some", "benchmarks"]).is_ok());
         assert!(Cli::try_parse_from(["hosthog", "claim", "15min"]).is_ok());
         assert!(Cli::try_parse_from(["fpgahog", "claim", "u280", "4h", "perf"]).is_ok());
+    }
+
+    /// A claimed board whose driver is not loaded yet has no nodes; that must not read as an
+    /// enforcement failure. Missing or unlocked nodes on a bound board still do.
+    #[test]
+    fn claimed_board_without_driver_waits_instead_of_failing() {
+        let devices = vec!["/dev/a".to_string(), "/dev/b".to_string()];
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        let only_a = |path: &str| path == "/dev/a";
+        assert_eq!(
+            describe_devices(&devices, true, false, none, none),
+            "claimed, waiting for driver (0/2 nodes present)"
+        );
+        // A node that already exists and is locked does not change that.
+        assert_eq!(
+            describe_devices(&devices, true, false, only_a, only_a),
+            "claimed, waiting for driver (1/2 nodes present)"
+        );
+        // Unbound, but a node exists and is not ours: a real failure.
+        assert_eq!(
+            describe_devices(&devices, true, false, none, only_a),
+            "ENFORCEMENT FAILED: 0/2 locked, 1 nodes missing"
+        );
+        // Driver bound, nodes missing: a real failure.
+        assert_eq!(
+            describe_devices(&devices, true, true, none, none),
+            "ENFORCEMENT FAILED: 0/2 locked, 2 nodes missing"
+        );
+        // Driver bound, nodes present but not locked (e.g. wrong owner): a real failure.
+        assert_eq!(
+            describe_devices(&devices, true, true, none, all),
+            "ENFORCEMENT FAILED: 0/2 locked"
+        );
+        assert_eq!(describe_devices(&devices, true, true, all, all), "2/2 locked");
+        // Unclaimed boards are unchanged.
+        assert_eq!(
+            describe_devices(&devices, false, false, none, none),
+            "unlocked, 2 of 2 nodes missing"
+        );
+        assert_eq!(describe_devices(&devices, false, true, none, all), "unlocked");
     }
 
     /// The hosthog form hinges on telling a timeout from a board name, and dateparser is

@@ -23,7 +23,7 @@ const FPGA_PCI_VENDORS: [&str; 2] = [
     "0x1172", // Intel / Altera
 ];
 
-const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+pub const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 
 /// Mode a claimed device node is set to: owner (the claimant) only.
 pub const LOCKED_MODE: u32 = 0o600;
